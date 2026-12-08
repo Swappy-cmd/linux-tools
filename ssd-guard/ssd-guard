@@ -1,0 +1,47 @@
+#!/bin/bash
+# ssd-guard (root): read the 990 PRO temp every 10 s, keep a log, warn the desktop when it runs hot.
+# 2026-11-21: every reading goes to RAM (/run/ssd-guard/log.csv); the SSD log only gets a row when temp moves >=2 C,
+# a throttle happens, or readings fail/recover (idle = no SSD writes).
+# Composite: warn >= 65 C, critical >= 75 C (drive self-throttles ~82). Controller (sensor 2): warn >= 80 C.
+USER_NAME=${SSD_GUARD_USER:-${SUDO_USER:-$USER}}; USER_ID=$(id -u "$USER_NAME")
+RUN=/run/ssd-guard; LOG=/var/log/ssd-guard.csv; mkdir -p $RUN; chmod 755 $RUN
+[ -f $LOG ] || echo "time,temp_c,ctrl_c,throttle_events" > $LOG; chmod 644 $LOG
+RLOG=$RUN/log.csv; [ -f $RLOG ] || echo "time,temp_c,ctrl_c,throttle_events" > $RLOG; chmod 644 $RLOG
+disk_t=""; disk_thr=""; disk_err=0
+last_warn=0; level=0; prev_thr=""
+note() {  # urgency title body
+  runuser -u $USER_NAME -- env DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$USER_ID/bus \
+    notify-send -u "$1" -a "SSD guard" -i drive-harddisk "$2" "$3" 2>/dev/null
+}
+while :; do
+  s=$(smartctl -A -d "${SSD_GUARD_DEVICE_TYPE:-sntjmicron}" "${SSD_GUARD_DEVICE:-/dev/sda}" 2>/dev/null)
+  t=$(awk '/^Temperature:/{print $2}' <<<"$s"); c=$(awk '/Temperature Sensor 2/{print $4}' <<<"$s")
+  thr=$(awk '/Thermal Temp\. [12] Transition Count/{n+=$NF} END{print n+0}' <<<"$s")
+  now=$(date '+%F %T')
+  if [ -z "$t" ]; then
+    (( disk_err )) || { echo "$now,ERR,ERR,ERR" >> $LOG; disk_err=1; }; echo "$now,ERR,ERR,ERR" >> $RLOG; echo "$now no reading" > $RUN/now; sleep 10; continue
+  fi
+  echo "$now,$t,$c,$thr" >> $RLOG; echo "$now $t $c $thr" > $RUN/now
+  if (( disk_err )) || [ -z "$disk_t" ] || (( t - disk_t >= 2 || disk_t - t >= 2 )) || [ "$thr" != "$disk_thr" ]; then
+    echo "$now,$t,$c,$thr" >> $LOG; disk_t=$t; disk_thr=$thr; disk_err=0
+  fi
+  new=0; (( t >= 65 || c >= 80 )) && new=1; (( t >= 75 )) && new=2
+  ts=$(date +%s)
+  if [ -n "$prev_thr" ] && (( thr > prev_thr )); then
+    note critical "SSD just THROTTLED (${t} °C)" "It slowed itself down from heat. Cool it before heavy work."; logger -t ssd-guard "throttle event, temp $t ctrl $c"
+  fi; prev_thr=$thr
+  if (( new == 2 && (level < 2 || ts - last_warn > 60) )); then
+    note critical "SSD HOT: ${t} °C (controller ${c} °C)" "Fan on it now and pause big copies/installs/model loads. It throttles at ~82 °C."; last_warn=$ts
+  elif (( new == 1 && (level < 1 || ts - last_warn > 300) )); then
+    note normal "SSD warm: ${t} °C (controller ${c} °C)" "Point the fan at it or ease off heavy disk work."; last_warn=$ts
+  elif (( new == 0 && level > 0 && t <= 60 )); then
+    note low "SSD cooled down: ${t} °C" ""; 
+  fi
+  (( new > 0 || t <= 60 )) && level=$new
+  # RAM log: keep ~1 day (10k rows); SSD log: trim only past 60k rows (rare now)
+  if (( ts % 3600 < 10 )); then
+    [ $(wc -l < $RLOG) -gt 10000 ] && { head -1 $RLOG; tail -8640 $RLOG; } > $RLOG.tmp && mv $RLOG.tmp $RLOG && chmod 644 $RLOG
+    [ $(wc -l < $LOG) -gt 60000 ] && { head -1 $LOG; tail -50000 $LOG; } > $LOG.tmp && mv $LOG.tmp $LOG && chmod 644 $LOG
+  fi
+  sleep 10
+done

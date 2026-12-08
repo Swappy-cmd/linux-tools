@@ -1,0 +1,76 @@
+#!/usr/bin/python3 -I
+"""Launch Spotify (Flatpak) and mute it during ads; exits when Spotify closes.
+Event-driven (MPRIS PropertiesChanged), no polling, no disk writes.
+Launched by a desktop entry. Remove that entry to undo desktop integration."""
+import json, subprocess, sys
+from gi.repository import Gio, GLib
+
+BUS = 'org.mpris.MediaPlayer2.spotify'
+child = subprocess.Popen(['/usr/bin/flatpak', 'run', '--branch=stable', '--arch=x86_64',
+                          '--command=spotify', 'com.spotify.Client', *sys.argv[1:]])
+loop = GLib.MainLoop()
+bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+state = {'ad': None}
+
+def spotify_inputs():
+    try:
+        out = subprocess.run(['pactl', '-f', 'json', 'list', 'sink-inputs'], capture_output=True, text=True, timeout=5).stdout
+        ids = []
+        for s in json.loads(out or '[]'):
+            p = s.get('properties', {})
+            if 'spotify' in (p.get('application.name', '') + p.get('application.process.binary', '')).lower():
+                ids.append(str(s['index']))
+        return ids
+    except Exception:
+        return []
+
+def set_mute(mute, tries=6):
+    ids = spotify_inputs()
+    for i in ids:
+        subprocess.run(['pactl', 'set-sink-input-mute', i, '1' if mute else '0'])
+    if not ids and tries:   # stream not created yet (ad just started): retry shortly
+        GLib.timeout_add(500, lambda: (set_mute(mute, tries - 1), False)[1])
+
+def is_ad(md):
+    tid = str(md.get('mpris:trackid', ''))
+    title = str(md.get('xesam:title', ''))
+    artists = md.get('xesam:artist') or []
+    return (':ad:' in tid or '/ad/' in tid or title == 'Advertisement'
+            or (title == 'Spotify' and not any(artists)))
+
+def check(*_):
+    try:
+        v = bus.call_sync(BUS, '/org/mpris/MediaPlayer2', 'org.freedesktop.DBus.Properties', 'Get',
+                          GLib.Variant('(ss)', ('org.mpris.MediaPlayer2.Player', 'Metadata')),
+                          GLib.VariantType('(v)'), 0, 2000, None)
+        md = v.unpack()[0]
+    except Exception:
+        return
+    ad = is_ad(md)
+    if ad != state['ad']:
+        state['ad'] = ad
+        set_mute(ad)
+
+bus.signal_subscribe(BUS, 'org.freedesktop.DBus.Properties', 'PropertiesChanged',
+                     '/org/mpris/MediaPlayer2', None, 0, check)
+bus.signal_subscribe('org.freedesktop.DBus', 'org.freedesktop.DBus', 'NameOwnerChanged',
+                     '/org/freedesktop/DBus', BUS, 0, lambda *a: check())
+
+def child_done():
+    if child.poll() is None:
+        return True
+    # flatpak may hand off to an already-running instance; keep going while Spotify owns its MPRIS name
+    try:
+        has = bus.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus', 'NameHasOwner',
+                            GLib.Variant('(s)', (BUS,)), None, 0, 2000, None).unpack()[0]
+    except Exception:
+        has = False
+    if has:
+        return True
+    if state['ad']:
+        set_mute(False, 0)
+    loop.quit()
+    return False
+
+GLib.timeout_add_seconds(5, child_done)
+loop.run()

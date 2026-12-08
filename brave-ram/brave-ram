@@ -1,0 +1,102 @@
+#!/bin/bash
+# brave-ram: keep Brave's profile and cache in RAM so browsing doesn't wear the SSD.
+#
+# /tmp is RAM (tmpfs) and Brave's Flatpak sandbox can see it, so the profile lives in /tmp/brave-ram-UID
+# and ~/.var/app/com.brave.Browser/config/BraveSoftware is a symlink to it. The SSD copy
+# (BraveSoftware.disk) is refreshed hourly while Brave runs, when Brave closes, and at logout/shutdown.
+# rsync writes only files that changed, so nothing is written while Brave is closed.
+# Caches (HTTP, YouTube offline cache, shader caches) are never saved: they rebuild by themselves.
+# A crash or power cut loses at most ~1 hour of history/logins.
+#
+#   brave-ram status   where things are, sizes, last save
+#   brave-ram sync     save RAM -> SSD now
+#   brave-ram on       switch to RAM mode (Brave must be closed)
+#   brave-ram off      save and switch back to normal (Brave must be closed)
+#   brave-ram run      service loop (systemctl --user status brave-ram)
+set -u
+A=$HOME/.var/app/com.brave.Browser
+R=/tmp/brave-ram-$UID
+P=$A/config/BraveSoftware      # profile: saved to SSD
+C=$A/cache/BraveSoftware       # cache: RAM only
+STAMP=$R/.last-sync
+
+say() { echo "brave-ram: $*"; }
+die() { say "$*" >&2; exit 1; }
+running() { pgrep -u "$UID" -x brave >/dev/null; }
+is_on() { [ -L "$P" ] && [ -d "$P.disk" ]; }
+
+# Load the profile into RAM (after boot, /tmp is empty).
+seed() {
+    is_on || return 0
+    mkdir -p "$R" && chmod 700 "$R"
+    if [ ! -d "$R/profile" ]; then
+        rm -rf "$R/profile.tmp"
+        rsync -a "$P.disk/" "$R/profile.tmp/" || die "copy to RAM failed"
+        mv "$R/profile.tmp" "$R/profile"
+        say "profile loaded into RAM ($(du -sh "$R/profile" | cut -f1))"
+    fi
+    mkdir -p "$R/cache"
+}
+
+save() {
+    is_on && [ -d "$R/profile" ] || return 0
+    # --delete-excluded: rebuildable caches never reach the SSD copy
+    rsync -a --delete --delete-excluded \
+        --exclude='Service Worker/CacheStorage/' \
+        --exclude='GPUCache/' --exclude='GrShaderCache/' --exclude='GraphiteDawnCache/' \
+        --exclude='ShaderCache/' --exclude='GPUPersistentCache/' --exclude='Code Cache/' \
+        --exclude='component_crx_cache/' --exclude='DawnWebGPUCache/' --exclude='DawnGraphiteCache/' \
+        "$R/profile/" "$P.disk/" && date '+%F %T' > "$STAMP"
+}
+
+turn_on() {
+    running && die "close Brave first"
+    is_on && { say "already on"; seed; return; }
+    [ -d "$P" ] && [ ! -L "$P" ] || die "unexpected layout at $P"
+    mv "$P" "$P.disk"
+    if [ -d "$C" ] && [ ! -L "$C" ]; then mv "$C" "$C.disk"; fi
+    ln -sfn "$R/profile" "$P"
+    ln -sfn "$R/cache" "$C"
+    seed
+    say "on: Brave now runs from RAM"
+}
+
+turn_off() {
+    running && die "close Brave first"
+    is_on || { say "already off"; return; }
+    seed; save || die "save failed, nothing changed"
+    rm "$P" && mv "$P.disk" "$P"
+    if [ -L "$C" ]; then rm "$C"; [ -d "$C.disk" ] && mv "$C.disk" "$C"; fi
+    rm -rf "$R"
+    say "off: Brave back on the SSD"
+}
+
+loop() {
+    seed
+    local was=0 last; last=$(date +%s)
+    while :; do
+        sleep 60
+        [ -d "$R/profile" ] || seed            # recreated if /tmp was wiped
+        if running; then
+            was=1
+            (( $(date +%s) - last >= 3600 )) && { save; last=$(date +%s); }
+        elif (( was )); then
+            save; was=0; last=$(date +%s)      # Brave just closed
+        fi
+        # /tmp cleanup deletes files untouched for 10 days; refresh access times (RAM only, no SSD write)
+        (( $(date +%s) % 86400 < 60 )) && find "$R" -exec touch -a -h {} + 2>/dev/null
+    done
+}
+
+case ${1:-status} in
+    on)   turn_on ;;
+    off)  turn_off ;;
+    sync) save && say "saved to SSD" ;;
+    run)  loop ;;
+    status)
+        if is_on; then
+            say "ON — RAM: $(du -sh "$R/profile" 2>/dev/null | cut -f1) profile, $(du -sh "$R/cache" 2>/dev/null | cut -f1) cache"
+            say "SSD copy: $(du -sh "$P.disk" | cut -f1), last saved: $(cat "$STAMP" 2>/dev/null || echo never)"
+        else say "OFF — Brave uses the SSD directly"; fi ;;
+    *) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//' ;;
+esac

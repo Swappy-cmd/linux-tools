@@ -1,0 +1,19 @@
+#!/bin/bash
+# post-update health check; output path can be overridden with POSTBOOT_CHECK_OUTPUT.
+O=${POSTBOOT_CHECK_OUTPUT:-"$HOME/Documents/docs/postboot-check.md"}; mkdir -p "$(dirname "$O")"; sleep 20
+{
+echo "# Post-update check $(date '+%d %b %H:%M')"
+echo "- kernel: $(uname -r) (expected kernel (set locally))"
+echo "- nvidia module for this kernel: $(modinfo -k $(uname -r) nvidia 2>/dev/null | awk '/^version/{print $2}' || true)$(modinfo -k $(uname -r) nvidia >/dev/null 2>&1 || echo MISSING)"
+echo "- eGPU: $(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null || echo 'not attached / nvidia-smi failed')"
+echo "- failed system units: $(systemctl --failed --no-legend | awk '{print $2}' | tr '\n' ' ')"
+echo "- failed user units: $(systemctl --user --failed --no-legend | awk '{print $2}' | tr '\n' ' ')"
+for s in brave-ram mic-nc dnd-sound gpu-guard; do echo "- user service $s: $(systemctl --user is-active $s 2>/dev/null)"; done
+echo "- top-bar extension: $(gnome-extensions info navigation@cafinatedowl 2>/dev/null | grep -i state | xargs) (now-playing label new)"
+echo "- TTS daemon: $(pgrep -f 'ttsd.py' >/dev/null && echo running || echo DOWN)"
+echo "- local bridge process: $(pgrep -f 'codex-faltu.mjs' >/dev/null && echo running || echo DOWN)"
+echo "- network: $(curl -s -m 5 -o /dev/null -w '%{http_code}' https://fedoraproject.org)"
+echo "- display: $(gnome-randr 2>/dev/null | head -1 || xrandr 2>/dev/null | grep '\*' | head -2 | tr -s ' ')"
+echo "- root disk link: $(cat /sys/block/sda/device/../../../../speed 2>/dev/null) "
+echo; echo "## errors this boot (priority 0-3, last 25)"; journalctl -b -p 3 --no-pager -o short-monotonic 2>/dev/null | tail -25
+} > $O 2>&1
